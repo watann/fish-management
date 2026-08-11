@@ -13,8 +13,15 @@
    - **Database Password** ـێکی بەهێز دابنێ و لە شوێنێکی پارێزراو هەڵیبگرە
    - Region: نزیکترین هەرێم هەڵبژێرە (نموونە: Frankfurt)
 3. کە پڕۆژەکە ئامادە بوو، لە لای چەپەوە بڕۆ بۆ **SQL Editor**.
-4. ناوەڕۆکی فایلی `supabase_schema.sql` هەمووی کۆپی بکە و لەوێ دای بنێ و **Run** بکە.
-   - دەبێت بنووسێت "Success" — گەر هەڵەی دا، دڵنیابە هەمووی کۆپیت کردووە.
+4. تەنها یەکێک لەم دوو فایلە بەکاربهێنە:
+   - **پرۆژەی بەتاڵی نوێ:** ناوەڕۆکی `supabase_schema.sql` هەمووی کۆپی بکە.
+   - **ئەگەر پێشتر SQL ـی کۆنی v2 ـت بە سەرکەوتوویی Run کردووە:**
+     ناوەڕۆکی `supabase_upgrade_from_v2.sql` هەمووی کۆپی بکە. ئەمە داتای
+     هەبووت ناسڕێتەوە.
+5. دەقەکە لە SQL Editor دابنێ و **Run** بکە. دەبێت بنووسێت **Success**.
+
+> گرنگ: هەردوو فایلەکە Run مەکە. بۆ هەر داتابەیسێک تەنها فایلی گونجاوی
+> سەرەوە یەک جار بەکاربهێنە.
 
 ## بەشی ٢: درووستکردنی ئەکاونتی ئەدمین (خۆت)
 
@@ -26,8 +33,14 @@
    (UUID و ناوەکە بگۆڕە بە هی خۆت):
 
 ```sql
-insert into app_users (id, auth_id, name, role)
-values ('admin', 'ئێرە-UUID-ەکەت-دابنێ', 'ناوی خۆت', 'admin');
+insert into public.app_users (id, auth_id, name, role, admin_level)
+values (
+  'admin',
+  'ئێرە-UUID-ەکەت-دابنێ',
+  'ناوی خۆت',
+  'admin',
+  'owner'
+);
 ```
 
 ## بەشی ٣: بەستنەوەی ئەپەکە بە داتابەیسەوە
@@ -63,9 +76,11 @@ npm run dev
    - گرنگ: فایلی `.env` مەخەرە سەر GitHub (لە `.gitignore` دایە).
 2. بڕۆ بۆ **https://vercel.com** و بە GitHub بچۆ ژوورەوە.
 3. **Add New → Project** و ریپۆکەت هەڵبژێرە.
-4. لە بەشی **Environment Variables** هەردوو نرخەکەی `.env` زیاد بکە:
+4. لە بەشی **Environment Variables** ئەم سێ نرخە زیاد بکە:
    - `VITE_SUPABASE_URL`
    - `VITE_SUPABASE_ANON_KEY`
+   - `SUPABASE_SERVICE_ROLE_KEY` (لە Supabase → Project Settings → API Keys؛
+     ئەم کلیلی نهێنییە هەرگیز بە `VITE_` دەست پێ مەکات و بڵاوی مەکەرەوە)
 5. **Deploy** بکە — دوای خولەکێک وێبسایتەکەت ئامادەیە لەسەر
    ناونیشانێکی وەک `fish-management.vercel.app` یان ئەو domain ـەی Vercel بۆ Fish Management دیاری دەکات.
    دەشتوانیت دۆمەینی تایبەتی خۆتی پێ ببەستیت.
