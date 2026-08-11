@@ -1,0 +1,8 @@
+{
+  "appId": "com.mycompany.sarraf",
+  "appName": "Fish Management",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}
