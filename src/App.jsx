@@ -8,6 +8,7 @@ import { createReceiptReviewCommand, finalizeReceiptBatch, loadReceiptPolicy, re
 import { assignReceiptCustody, convertReceiptBatchToTransaction, loadPortalReceiptSummary } from "./services/receiptOperations";
 import { userFacingServiceError } from "./services/userFacingError";
 import { claimSharedReceiptHandoff, finishSharedReceiptHandoff, releaseSharedReceiptHandoff, sharedReceiptMessage, validateClaimedSharedFiles } from "./services/sharedReceiptHandoff";
+import { clearPasswordRecoveryLocation, isPasswordRecoveryUrl, passwordRecoveryRedirectUrl } from "./services/passwordRecovery";
 import { PortalDataStatus, PortalFrame, PortalPagedList, usePortalRoute } from "./components/portal/PortalFoundation";
 import { separatedCurrencySummary } from "./components/portal/portalModel";
 import { BRAND } from "./brand/brand";
@@ -1670,6 +1671,9 @@ const mapTxRecord = (r) => ({
 
 export default function App() {
   const [session, setSession] = useState(undefined);
+  const [passwordRecoveryState, setPasswordRecoveryState] = useState(() =>
+    typeof window !== "undefined" && isPasswordRecoveryUrl(window.location.href) ? "checking" : "idle"
+  ); // idle | checking | ready | invalid
   const [data, setData] = useState(null);
   const [profile, setProfile] = useState(null);
   const [accessState, setAccessState] = useState("checking"); // checking | mfa | ready | missing | error
@@ -1723,10 +1727,41 @@ export default function App() {
   const [pendingBatch, setPendingBatch] = useState(null);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => setSession(session));
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
-    return () => sub.subscription.unsubscribe();
+    let mounted = true;
+    const { data: sub } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!mounted) return;
+      setSession(nextSession);
+      if (event === "PASSWORD_RECOVERY") setPasswordRecoveryState("ready");
+    });
+
+    supabase.auth.getSession()
+      .then(({ data: { session: currentSession } }) => {
+        if (!mounted) return;
+        setSession(currentSession);
+        setPasswordRecoveryState((current) =>
+          current === "checking" ? (currentSession ? "ready" : "invalid") : current
+        );
+      })
+      .catch((error) => {
+        console.error("Auth session initialization failed", error);
+        if (!mounted) return;
+        setSession(null);
+        setPasswordRecoveryState((current) => current === "checking" ? "invalid" : current);
+      });
+
+    return () => {
+      mounted = false;
+      sub.subscription.unsubscribe();
+    };
   }, []);
+  useEffect(() => {
+    if (passwordRecoveryState !== "ready") return;
+    clearPasswordRecoveryLocation({
+      locationLike: window.location,
+      historyLike: window.history,
+      force: true,
+    });
+  }, [passwordRecoveryState]);
   useEffect(() => {
     if (!profile || accessState !== "ready") return;
     loadNotes();
@@ -3192,7 +3227,21 @@ export default function App() {
     return supabase.auth.signOut();
   };
 
+  const leavePasswordRecovery = async () => {
+    try { await supabase.auth.signOut({ scope: "local" }); } catch {}
+    clearPasswordRecoveryLocation({
+      locationLike: window.location,
+      historyLike: window.history,
+      force: true,
+    });
+    setPasswordRecoveryState("idle");
+    setSession(null);
+  };
+
   /* ───────── ڕەندەر ───────── */
+  if (passwordRecoveryState === "checking") return <><Styles /><Splash t={l10n("پشکنینی لینکی گۆڕینی وشەی نهێنی...", "Checking password reset link…", "جارٍ التحقق من رابط إعادة تعيين كلمة المرور…")} /></>;
+  if (passwordRecoveryState === "invalid") return <><Styles /><PasswordRecoveryInvalid onBack={leavePasswordRecovery} /></>;
+  if (passwordRecoveryState === "ready") return <><Styles /><PasswordRecovery onComplete={leavePasswordRecovery} sessionReady={!!session} /></>;
   if (session === undefined) return <><Styles /><Splash t={tr("بارکردنی سیستەم...")} /></>;
   if (!session) return <><Styles /><Login /></>;
   if (accessState === "checking") return <><Styles /><Splash t={tr("پشکنینی پاراستنی ئەکاونت...")} signOut={signOut} /></>;
@@ -3758,12 +3807,187 @@ function MfaGate({ profile, onReady, onSignOut }) {
   );
 }
 
+function PasswordRecoveryShell({ children }) {
+  return (
+    <div dir={LANGS[_lang]?.dir || "rtl"} data-role="admin"
+      className="min-h-screen flex items-center justify-center p-6 relative overflow-hidden"
+      style={{ background: "var(--bg)", color: "var(--txt)" }}>
+      <div className="absolute inset-x-0 -top-24 h-[420px] pointer-events-none"
+        style={{ background: "radial-gradient(60% 100% at 50% 0%, rgba(224,169,74,.14), transparent 72%)" }} />
+      <div className="absolute -bottom-32 -start-24 w-[400px] h-[400px] rounded-full pointer-events-none"
+        style={{ background: "radial-gradient(circle, rgba(124,107,245,.09), transparent 70%)" }} />
+      <div className="w-full max-w-[400px] relative rise">
+        <div className="text-center mb-8">
+          <BrandLogo variant="horizontal" theme="light" className="w-[220px] h-auto mx-auto mb-4 dark-brand-logo" />
+          <p className="text-[13px] mt-1.5" lang="ckb" style={{ color: "var(--txt-3)" }}>{BRAND.slogan.ckb}</p>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function PasswordRecoveryInvalid({ onBack }) {
+  return (
+    <PasswordRecoveryShell>
+      <Card className="p-6 md:p-7">
+        <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-5"
+          style={{ background: "var(--neg-bg)", color: "var(--neg)" }}>
+          <ShieldAlert className="w-7 h-7" />
+        </div>
+        <h1 className="text-xl font-bold">
+          {l10n("لینکەکە دروست نییە یان کاتی بەسەرچووە", "This link is invalid or expired", "الرابط غير صالح أو منتهي الصلاحية")}
+        </h1>
+        <p className="text-sm mt-2 leading-6" style={{ color: "var(--txt-2)" }}>
+          {l10n(
+            "بگەڕێوە بۆ پەڕەی چوونە ژوورەوە و «وشەی نهێنیت لەبیر کردووە؟» دابگرە تا لینکێکی نوێ بۆت بنێردرێت.",
+            "Return to sign in and choose “Forgot password?” to request a fresh link.",
+            "ارجع إلى تسجيل الدخول واختر «نسيت كلمة المرور؟» لطلب رابط جديد."
+          )}
+        </p>
+        <Btn onClick={onBack} className="w-full mt-6">
+          {l10n("گەڕانەوە بۆ چوونە ژوورەوە", "Back to sign in", "العودة إلى تسجيل الدخول")}
+        </Btn>
+      </Card>
+    </PasswordRecoveryShell>
+  );
+}
+
+function PasswordRecovery({ onComplete, sessionReady }) {
+  const [password, setPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [show, setShow] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState(false);
+
+  const updatePassword = async (event) => {
+    event?.preventDefault?.();
+    if (busy) return;
+    if (!sessionReady) {
+      setError(l10n("دانیشتنەکە بەسەرچووە؛ لینکێکی نوێ داوا بکە.", "Your session expired; request a new link.", "انتهت الجلسة؛ اطلب رابطاً جديداً."));
+      return;
+    }
+    if (password.length < 12) {
+      setError(l10n("وشەی نهێنی دەبێت لانیکەم ١٢ پیت بێت.", "Password must be at least 12 characters.", "يجب ألا تقل كلمة المرور عن 12 حرفاً."));
+      return;
+    }
+    if (password !== confirmation) {
+      setError(l10n("دوو وشەی نهێنییەکە یەکسان نین.", "The two passwords do not match.", "كلمتا المرور غير متطابقتين."));
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+    try {
+      const { error: updateError } = await supabase.auth.updateUser({ password });
+      if (updateError) throw updateError;
+      const { error: signOutError } = await supabase.auth.signOut({ scope: "local" });
+      if (signOutError) console.warn("Local sign out after password recovery failed", signOutError.message || "");
+      setPassword("");
+      setConfirmation("");
+      setSuccess(true);
+    } catch (updateError) {
+      console.error("Password recovery update failed", updateError);
+      const samePassword = /same password|different from the old/i.test(updateError?.message || "");
+      setError(samePassword
+        ? l10n("وشەی نهێنییەکی جیاواز لە کۆنەکە هەڵبژێرە.", "Choose a password different from the old one.", "اختر كلمة مرور مختلفة عن القديمة.")
+        : l10n("گۆڕینی وشەی نهێنی سەرکەوتوو نەبوو؛ لینکێکی نوێ داوا بکە.", "Password update failed; request a new link.", "تعذّر تحديث كلمة المرور؛ اطلب رابطاً جديداً."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (success) {
+    return (
+      <PasswordRecoveryShell>
+        <Card className="p-6 md:p-7">
+          <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-5"
+            style={{ background: "var(--pos-bg)", color: "var(--pos)" }}>
+            <CheckCircle2 className="w-7 h-7" />
+          </div>
+          <h1 className="text-xl font-bold">
+            {l10n("وشەی نهێنی گۆڕدرا", "Password updated", "تم تحديث كلمة المرور")}
+          </h1>
+          <p className="text-sm mt-2 leading-6" style={{ color: "var(--txt-2)" }}>
+            {l10n("ئێستا دەتوانیت بە وشەی نهێنییە نوێیەکەت بچیتە ژوورەوە.", "You can now sign in with your new password.", "يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.")}
+          </p>
+          <Btn onClick={onComplete} className="w-full mt-6">
+            {l10n("چوون بۆ پەڕەی چوونە ژوورەوە", "Go to sign in", "الذهاب إلى تسجيل الدخول")}
+          </Btn>
+        </Card>
+      </PasswordRecoveryShell>
+    );
+  }
+
+  return (
+    <PasswordRecoveryShell>
+      <Card className="p-6 md:p-7">
+        <div className="w-14 h-14 rounded-2xl flex items-center justify-center mb-5"
+          style={{ background: "var(--pos-bg)", color: "var(--pos)" }}>
+          <KeyRound className="w-7 h-7" />
+        </div>
+        <h1 className="text-xl font-bold">
+          {l10n("وشەی نهێنییەکی نوێ دابنێ", "Set a new password", "عيّن كلمة مرور جديدة")}
+        </h1>
+        <p className="text-sm mt-2 leading-6" style={{ color: "var(--txt-2)" }}>
+          {l10n("وشەی نهێنییەکە لانیکەم ١٢ پیت بێت و تەنها خۆت بیزانە.", "Use at least 12 characters and keep it private.", "استخدم 12 حرفاً على الأقل واحتفظ بها لنفسك.")}
+        </p>
+
+        <form className="mt-5 space-y-3" onSubmit={updatePassword}>
+          <div>
+            <Lbl>{l10n("وشەی نهێنییە نوێیەکە", "New password", "كلمة المرور الجديدة")}</Lbl>
+            <div className="relative">
+              <input type={show ? "text" : "password"} autoComplete="new-password" dir="ltr"
+                value={password} onChange={(e) => setPassword(e.target.value)} autoFocus
+                className="w-full ps-4 pe-12 py-3.5 text-[15px] outline-none"
+                style={fieldSty} onFocus={onFoc} onBlur={onBlr} />
+              <button type="button" onClick={() => setShow((value) => !value)}
+                aria-label={show ? l10n("شاردنەوەی وشەی نهێنی", "Hide password", "إخفاء كلمة المرور") : l10n("نیشاندانی وشەی نهێنی", "Show password", "إظهار كلمة المرور")}
+                className="absolute end-3 top-1/2 -translate-y-1/2 p-1.5 tap" style={{ color: "var(--txt-3)" }}>
+                {show ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+          <div>
+            <Lbl>{l10n("دووبارەکردنەوەی وشەی نهێنی", "Confirm new password", "تأكيد كلمة المرور الجديدة")}</Lbl>
+            <input type={show ? "text" : "password"} autoComplete="new-password" dir="ltr"
+              value={confirmation} onChange={(e) => setConfirmation(e.target.value)}
+              className="w-full px-4 py-3.5 text-[15px] outline-none"
+              style={fieldSty} onFocus={onFoc} onBlur={onBlr} />
+          </div>
+
+          {error && (
+            <div role="alert" className="text-[13px] rounded-[var(--r-sm)] px-4 py-3 flex items-center gap-2.5 drop"
+              style={{ background: "var(--neg-bg)", color: "var(--neg)", border: "1px solid color-mix(in srgb, var(--neg) 26%, transparent)" }}>
+              <AlertTriangle className="w-4 h-4 shrink-0" /> {error}
+            </div>
+          )}
+
+          <Btn type="submit" disabled={busy || !sessionReady} className="w-full !py-3.5 !text-[15px]">
+            {busy ? l10n("گۆڕین...", "Updating…", "جارٍ التحديث…") : l10n("گۆڕینی وشەی نهێنی", "Update password", "تحديث كلمة المرور")}
+          </Btn>
+          <button type="button" onClick={onComplete} disabled={busy}
+            className="w-full text-xs font-semibold py-2" style={{ color: "var(--txt-3)" }}>
+            {l10n("پاشگەزبوونەوە", "Cancel", "إلغاء")}
+          </button>
+        </form>
+      </Card>
+    </PasswordRecoveryShell>
+  );
+}
+
 function Login() {
   const [id, setId] = useState("");
   const [pw, setPw] = useState("");
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [resetEmail, setResetEmail] = useState("");
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState("");
+  const [resetSent, setResetSent] = useState(false);
 
   // Login identity: keep legacy local-number accounts working while accepting
   // equivalent Iraqi formats such as 0770..., +964770..., and 00964770....
@@ -3828,6 +4052,33 @@ function Login() {
     await go(saved);
   };
 
+  const requestPasswordReset = async () => {
+    const email = String(resetEmail || "").trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setResetError(l10n("ئیمەیڵێکی دروست بنووسە.", "Enter a valid email address.", "أدخل بريداً إلكترونياً صالحاً."));
+      return;
+    }
+
+    setResetBusy(true);
+    setResetError("");
+    setResetSent(false);
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: passwordRecoveryRedirectUrl(window.location),
+      });
+      if (error) throw error;
+      setResetSent(true);
+    } catch (resetRequestError) {
+      console.error("Password reset request failed", resetRequestError);
+      const rateLimited = resetRequestError?.status === 429 || /rate limit|security purposes/i.test(resetRequestError?.message || "");
+      setResetError(rateLimited
+        ? l10n("داواکاری زۆرە؛ چەند خولەک چاوەڕێ بکە و دووبارە هەوڵ بدە.", "Too many requests; wait a few minutes and try again.", "طلبات كثيرة؛ انتظر بضع دقائق ثم حاول مجدداً.")
+        : l10n("نەتوانرا لینکەکە بنێردرێت؛ دووبارە هەوڵ بدە.", "The link could not be sent; try again.", "تعذّر إرسال الرابط؛ حاول مجدداً."));
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
   return (
     <div dir={LANGS[_lang]?.dir || "rtl"} data-role="admin"
       className="min-h-screen flex items-center justify-center p-6 relative overflow-hidden"
@@ -3881,6 +4132,42 @@ function Login() {
           <Btn onClick={() => go()} disabled={busy} className="w-full !py-3.5 !text-[15px] mt-1">
             {busy ? "..." : tr("چوونە ژوورەوە")}
           </Btn>
+
+          <button type="button" onClick={() => {
+            setForgotOpen((open) => !open);
+            setResetError("");
+            setResetSent(false);
+            if (!resetEmail && id.includes("@")) setResetEmail(id.trim());
+          }} className="w-full text-[12px] font-semibold py-2 tap" style={{ color: "var(--txt-2)" }}>
+            {l10n("وشەی نهێنیت لەبیر کردووە؟", "Forgot password?", "نسيت كلمة المرور؟")}
+          </button>
+
+          {forgotOpen && (
+            <div className="rounded-[var(--r-sm)] p-4 space-y-3 drop"
+              style={{ background: "var(--glass)", border: "1px solid var(--line)" }}>
+              <p className="text-[12px] leading-5" style={{ color: "var(--txt-2)" }}>
+                {l10n("ئیمەیڵی ئەکاونتەکەت بنووسە؛ لینکێکی پارێزراو بۆت دەنێرین.", "Enter your account email and we will send a secure reset link.", "أدخل بريد حسابك وسنرسل رابطاً آمناً لإعادة التعيين.")}
+              </p>
+              <div>
+                <Lbl>{l10n("ئیمەیڵ", "Email", "البريد الإلكتروني")}</Lbl>
+                <input dir="ltr" type="email" inputMode="email" autoComplete="email"
+                  value={resetEmail} onChange={(e) => setResetEmail(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && requestPasswordReset()}
+                  placeholder="name@example.com" className="w-full px-4 py-3 text-[14px] outline-none"
+                  style={fieldSty} onFocus={onFoc} onBlur={onBlr} />
+              </div>
+              {resetError && <div role="alert" className="text-[12px]" style={{ color: "var(--neg)" }}>{resetError}</div>}
+              {resetSent && (
+                <div role="status" className="text-[12px] leading-5 rounded-lg px-3 py-2"
+                  style={{ background: "var(--pos-bg)", color: "var(--pos)" }}>
+                  {l10n("ئەگەر ئەم ئیمەیڵە بە ئەکاونتێکەوە بەسترابێت، لینکەکە نێردرا. ئینباکس و Spam بپشکنە.", "If this email belongs to an account, the link was sent. Check your inbox and spam folder.", "إذا كان البريد مرتبطاً بحساب فقد أُرسل الرابط. تحقق من الوارد والرسائل غير المرغوب فيها.")}
+                </div>
+              )}
+              <Btn kind="ghost" onClick={requestPasswordReset} disabled={resetBusy} className="w-full !py-2.5 !text-[13px]">
+                {resetBusy ? l10n("ناردن...", "Sending…", "جارٍ الإرسال…") : l10n("ناردنی لینکی نوێ", "Send new link", "إرسال رابط جديد")}
+              </Btn>
+            </div>
+          )}
 
           {bio && (
             <button onClick={goBio} disabled={busy}
