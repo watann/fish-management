@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
+  classifyPasswordResetRequestError,
   isPasswordRecoveryUrl,
+  PASSWORD_RESET_EMAIL_LIMIT_COOLDOWN_MS,
+  PASSWORD_RESET_REQUEST_COOLDOWN_MS,
   passwordRecoveryRedirectUrl,
   sanitizedPasswordRecoveryPath,
 } from "../src/services/passwordRecovery.js";
@@ -34,6 +37,24 @@ test("the reset request redirects back to the current deployed application path"
     passwordRecoveryRedirectUrl({ origin: "https://fish.example", pathname: "operations" }),
     "https://fish.example/operations"
   );
+});
+
+test("password reset request failures are safely categorized", () => {
+  assert.equal(classifyPasswordResetRequestError({ status: 429 }), "request_rate_limit");
+  assert.equal(classifyPasswordResetRequestError({ code: "over_request_rate_limit" }), "request_rate_limit");
+  assert.equal(classifyPasswordResetRequestError({ code: "over_email_send_rate_limit" }), "email_rate_limit");
+  assert.equal(classifyPasswordResetRequestError({ code: "captcha_failed" }), "captcha");
+  assert.equal(classifyPasswordResetRequestError({ message: "Email address not authorized" }), "email_not_authorized");
+  assert.equal(classifyPasswordResetRequestError({ message: "Failed to fetch" }), "network");
+  assert.equal(classifyPasswordResetRequestError({ status: 500, message: "Error sending recovery email" }), "provider");
+  assert.equal(classifyPasswordResetRequestError({ message: "Something else" }), "unknown");
+});
+
+test("the resend cooldown matches Supabase's per-user recovery window", () => {
+  assert.equal(PASSWORD_RESET_REQUEST_COOLDOWN_MS, 60_000);
+  assert.equal(PASSWORD_RESET_EMAIL_LIMIT_COOLDOWN_MS, 3_600_000);
+  assert.match(app, /disabled=\{resetBusy \|\| resetCooldownSeconds > 0\}/);
+  assert.match(app, /fish-password-reset-cooldown-until/);
 });
 
 test("the app handles the recovery event before normal authenticated routing", () => {
