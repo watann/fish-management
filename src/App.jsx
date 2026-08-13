@@ -8,7 +8,14 @@ import { createReceiptReviewCommand, finalizeReceiptBatch, loadReceiptPolicy, re
 import { assignReceiptCustody, convertReceiptBatchToTransaction, loadPortalReceiptSummary } from "./services/receiptOperations";
 import { userFacingServiceError } from "./services/userFacingError";
 import { claimSharedReceiptHandoff, finishSharedReceiptHandoff, releaseSharedReceiptHandoff, sharedReceiptMessage, validateClaimedSharedFiles } from "./services/sharedReceiptHandoff";
-import { clearPasswordRecoveryLocation, isPasswordRecoveryUrl, passwordRecoveryRedirectUrl } from "./services/passwordRecovery";
+import {
+  clearPasswordRecoveryLocation,
+  classifyPasswordResetRequestError,
+  isPasswordRecoveryUrl,
+  PASSWORD_RESET_EMAIL_LIMIT_COOLDOWN_MS,
+  PASSWORD_RESET_REQUEST_COOLDOWN_MS,
+  passwordRecoveryRedirectUrl,
+} from "./services/passwordRecovery";
 import { PortalDataStatus, PortalFrame, PortalPagedList, usePortalRoute } from "./components/portal/PortalFoundation";
 import { separatedCurrencySummary } from "./components/portal/portalModel";
 import { BRAND } from "./brand/brand";
@@ -3988,6 +3995,35 @@ function Login() {
   const [resetBusy, setResetBusy] = useState(false);
   const [resetError, setResetError] = useState("");
   const [resetSent, setResetSent] = useState(false);
+  const [resetCooldownUntil, setResetCooldownUntil] = useState(() => {
+    try { return Number(sessionStorage.getItem("fish-password-reset-cooldown-until")) || 0; }
+    catch { return 0; }
+  });
+  const [resetClock, setResetClock] = useState(() => Date.now());
+  const resetCooldownSeconds = Math.max(0, Math.ceil((resetCooldownUntil - resetClock) / 1000));
+
+  useEffect(() => {
+    if (resetCooldownUntil <= Date.now()) return;
+    setResetClock(Date.now());
+    const timer = setInterval(() => {
+      const timestamp = Date.now();
+      setResetClock(timestamp);
+      if (timestamp >= resetCooldownUntil) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resetCooldownUntil]);
+
+  useEffect(() => {
+    if (resetCooldownUntil > resetClock) return;
+    try { sessionStorage.removeItem("fish-password-reset-cooldown-until"); } catch {}
+  }, [resetCooldownUntil, resetClock]);
+
+  const startResetCooldown = (duration = PASSWORD_RESET_REQUEST_COOLDOWN_MS) => {
+    const until = Date.now() + duration;
+    try { sessionStorage.setItem("fish-password-reset-cooldown-until", String(until)); } catch {}
+    setResetClock(Date.now());
+    setResetCooldownUntil(until);
+  };
 
   // Login identity: keep legacy local-number accounts working while accepting
   // equivalent Iraqi formats such as 0770..., +964770..., and 00964770....
@@ -4053,6 +4089,7 @@ function Login() {
   };
 
   const requestPasswordReset = async () => {
+    if (resetBusy || resetCooldownSeconds > 0) return;
     const email = String(resetEmail || "").trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       setResetError(l10n("ئیمەیڵێکی دروست بنووسە.", "Enter a valid email address.", "أدخل بريداً إلكترونياً صالحاً."));
@@ -4068,12 +4105,50 @@ function Login() {
       });
       if (error) throw error;
       setResetSent(true);
+      startResetCooldown();
     } catch (resetRequestError) {
       console.error("Password reset request failed", resetRequestError);
-      const rateLimited = resetRequestError?.status === 429 || /rate limit|security purposes/i.test(resetRequestError?.message || "");
-      setResetError(rateLimited
-        ? l10n("داواکاری زۆرە؛ چەند خولەک چاوەڕێ بکە و دووبارە هەوڵ بدە.", "Too many requests; wait a few minutes and try again.", "طلبات كثيرة؛ انتظر بضع دقائق ثم حاول مجدداً.")
-        : l10n("نەتوانرا لینکەکە بنێردرێت؛ دووبارە هەوڵ بدە.", "The link could not be sent; try again.", "تعذّر إرسال الرابط؛ حاول مجدداً."));
+      const kind = classifyPasswordResetRequestError(resetRequestError);
+      if (kind === "request_rate_limit") startResetCooldown();
+      if (kind === "email_rate_limit") startResetCooldown(PASSWORD_RESET_EMAIL_LIMIT_COOLDOWN_MS);
+      const message = {
+        request_rate_limit: l10n(
+          "داواکارییەکان زۆر خێران؛ ٦٠ چرکە چاوەڕێ بکە و تەنها یەک جار دووبارە هەوڵ بدە.",
+          "Requests are too frequent. Wait 60 seconds, then try only once.",
+          "الطلبات متقاربة جداً. انتظر 60 ثانية ثم حاول مرة واحدة فقط."
+        ),
+        email_rate_limit: l10n(
+          "سنووری خزمەتگوزاری بنەڕەتی Supabase پڕ بووە (٢ ئیمەیڵ لە کاتژمێرێکدا)؛ پێش تێپەڕبوونی کاتژمێرێک دووبارە هەوڵ مەدە.",
+          "Supabase's built-in limit is exhausted (2 emails per hour). Do not retry until an hour has passed.",
+          "تم استنفاد حد Supabase المدمج (رسالتان في الساعة). لا تحاول مجدداً قبل مرور ساعة."
+        ),
+        network: l10n(
+          "پەیوەندی ئینتەرنێت یان Supabase کاتێک پچڕا؛ دڵنیابە لە ئینتەرنێت و دووبارە هەوڵ بدە.",
+          "The connection to Supabase was interrupted. Check your internet and try again.",
+          "انقطع الاتصال بـ Supabase. تحقق من الإنترنت ثم حاول مجدداً."
+        ),
+        captcha: l10n(
+          "پاراستنی CAPTCHA پێویستە، بەڵام لەم فۆڕمەدا ئامادە نییە؛ پەیوەندی بە بەڕێوبەر بکە.",
+          "CAPTCHA verification is required but is not configured on this form. Contact the administrator.",
+          "التحقق عبر CAPTCHA مطلوب لكنه غير مهيأ في هذا النموذج. تواصل مع المسؤول."
+        ),
+        email_not_authorized: l10n(
+          "خزمەتگوزاری ئیمەیڵی Supabase ئەم وەرگرە ڕێگەپێنادات؛ SMTP ـی تایبەت پێویستە.",
+          "Supabase's email service does not authorize this recipient; custom SMTP is required.",
+          "خدمة بريد Supabase لا تسمح بهذا المستلم؛ يلزم SMTP مخصص."
+        ),
+        provider: l10n(
+          "خزمەتگوزاری ناردنی ئیمەیڵ کاتێک بەردەست نییە؛ چەند خولەکێک دواتر تەنها یەک جار هەوڵ بدە.",
+          "The email provider is temporarily unavailable. Wait a few minutes, then try only once.",
+          "مزود البريد غير متاح مؤقتاً. انتظر بضع دقائق ثم حاول مرة واحدة فقط."
+        ),
+        unknown: l10n(
+          "Supabase داواکارییەکەی ڕەت کردەوە؛ چەند خولەکێک دواتر تەنها یەک جار هەوڵ بدە.",
+          "Supabase rejected the request. Wait a few minutes, then try only once.",
+          "رفض Supabase الطلب. انتظر بضع دقائق ثم حاول مرة واحدة فقط."
+        ),
+      }[kind];
+      setResetError(message);
     } finally {
       setResetBusy(false);
     }
@@ -4163,8 +4238,22 @@ function Login() {
                   {l10n("ئەگەر ئەم ئیمەیڵە بە ئەکاونتێکەوە بەسترابێت، لینکەکە نێردرا. ئینباکس و Spam بپشکنە.", "If this email belongs to an account, the link was sent. Check your inbox and spam folder.", "إذا كان البريد مرتبطاً بحساب فقد أُرسل الرابط. تحقق من الوارد والرسائل غير المرغوب فيها.")}
                 </div>
               )}
-              <Btn kind="ghost" onClick={requestPasswordReset} disabled={resetBusy} className="w-full !py-2.5 !text-[13px]">
-                {resetBusy ? l10n("ناردن...", "Sending…", "جارٍ الإرسال…") : l10n("ناردنی لینکی نوێ", "Send new link", "إرسال رابط جديد")}
+              <Btn kind="ghost" onClick={requestPasswordReset} disabled={resetBusy || resetCooldownSeconds > 0} className="w-full !py-2.5 !text-[13px]">
+                {resetBusy
+                  ? l10n("ناردن...", "Sending…", "جارٍ الإرسال…")
+                  : resetCooldownSeconds > 0
+                    ? l10n(
+                      resetCooldownSeconds >= 60
+                        ? `دووبارە ناردن دوای ${Math.ceil(resetCooldownSeconds / 60)} خولەک`
+                        : `دووبارە ناردن دوای ${resetCooldownSeconds} چرکە`,
+                      resetCooldownSeconds >= 60
+                        ? `Send again in ${Math.ceil(resetCooldownSeconds / 60)}m`
+                        : `Send again in ${resetCooldownSeconds}s`,
+                      resetCooldownSeconds >= 60
+                        ? `إعادة الإرسال بعد ${Math.ceil(resetCooldownSeconds / 60)} د`
+                        : `إعادة الإرسال بعد ${resetCooldownSeconds} ث`
+                    )
+                    : l10n("ناردنی لینکی نوێ", "Send new link", "إرسال رابط جديد")}
               </Btn>
             </div>
           )}

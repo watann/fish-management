@@ -12,6 +12,24 @@ const RECOVERY_AUTH_KEYS = [
   "type",
 ];
 
+export const PASSWORD_RESET_REQUEST_COOLDOWN_MS = 60_000;
+export const PASSWORD_RESET_EMAIL_LIMIT_COOLDOWN_MS = 60 * 60_000;
+
+export const classifyPasswordResetRequestError = (error) => {
+  const status = Number(error?.status ?? error?.statusCode ?? 0);
+  const code = String(error?.code ?? error?.error_code ?? "").toLowerCase();
+  const message = String(error?.message ?? error?.error_description ?? "").toLowerCase();
+  const signal = `${code} ${message}`;
+
+  if (/over_email_send_rate_limit|email[_ -]?rate[_ -]?limit|rate[_ -]?limit.*email/.test(signal)) return "email_rate_limit";
+  if (status === 429 || /rate[_ -]?limit|too many requests|over_request_rate_limit|security purposes/.test(signal)) return "request_rate_limit";
+  if (/captcha|challenge verification/.test(signal)) return "captcha";
+  if (/email.*not.*authorized|email_address_not_authorized|team member/.test(signal)) return "email_not_authorized";
+  if (/failed to fetch|fetch failed|network request|networkerror|load failed|timed? ?out|connection/.test(signal)) return "network";
+  if (status >= 500 || /error sending recovery email|smtp|mailer|email provider|sending.*email/.test(signal)) return "provider";
+  return "unknown";
+};
+
 const parseUrl = (value) => {
   try {
     return new URL(value, "https://fish-management.invalid");
